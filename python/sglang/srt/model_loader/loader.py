@@ -60,6 +60,7 @@ from sglang.srt.model_loader.weight_utils import (
     pt_weights_iterator,
     safetensors_weights_iterator,
     set_runai_streamer_env,
+    fastsafetensors_weights_iterator
 )
 from sglang.srt.utils import (
     get_bool_env_var,
@@ -367,24 +368,30 @@ class DefaultModelLoader(BaseModelLoader):
                 hf_weights_files,
             )
         elif use_safetensors:
-            from sglang.srt.managers.schedule_batch import global_server_args_dict
-
-            weight_loader_disable_mmap = global_server_args_dict.get(
-                "weight_loader_disable_mmap"
-            )
-
-            if extra_config.get("enable_multithread_load"):
-                weights_iterator = multi_thread_safetensors_weights_iterator(
+            if self.load_config.load_format == LoadFormat.FASTSAFETENSORS:
+                weights_iterator = fastsafetensors_weights_iterator(
                     hf_weights_files,
-                    max_workers=extra_config.get(
-                        "num_threads", self.DEFAULT_NUM_THREADS
-                    ),
-                    disable_mmap=weight_loader_disable_mmap,
+                    self.load_config.use_tqdm_on_load,
                 )
             else:
-                weights_iterator = safetensors_weights_iterator(
-                    hf_weights_files, disable_mmap=weight_loader_disable_mmap
+                from sglang.srt.managers.schedule_batch import global_server_args_dict
+
+                weight_loader_disable_mmap = global_server_args_dict.get(
+                    "weight_loader_disable_mmap"
                 )
+
+                if extra_config.get("enable_multithread_load"):
+                    weights_iterator = multi_thread_safetensors_weights_iterator(
+                        hf_weights_files,
+                        max_workers=extra_config.get(
+                            "num_threads", self.DEFAULT_NUM_THREADS
+                        ),
+                        disable_mmap=weight_loader_disable_mmap,
+                    )
+                else:
+                    weights_iterator = safetensors_weights_iterator(
+                        hf_weights_files, disable_mmap=weight_loader_disable_mmap
+                    )
 
         else:
             if extra_config.get("enable_multithread_load"):
