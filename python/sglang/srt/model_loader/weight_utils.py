@@ -9,7 +9,9 @@ import json
 import logging
 import os
 import tempfile
+import time
 from collections import defaultdict
+from functools import wraps
 from typing import (
     Any,
     Callable,
@@ -53,9 +55,9 @@ from sglang.srt.utils import (
 from sglang.utils import is_in_ci
 
 try:
-    from fastsafetensors import SafeTensorsFileLoader, SingleGroup
+    from fastsafetensors import ParallelLoader, SingleGroup
 except ImportError as e:
-    SafeTensorsFileLoader = SingleGroup = None
+    ParallelLoader = SingleGroup = None
 
 logger = logging.getLogger(__name__)
 
@@ -750,59 +752,68 @@ def safetensors_weights_iterator(
                     yield name, f.get_tensor(name)
 
 
+def enable_tqdm(use_tqdm_on_load: bool):
+    return use_tqdm_on_load and (
+        not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0
+    )
+
+
+def timer_wrapper(description=""):
+    def decorator(func):
+        @wraps(func)
+        def wrapped(*args, **kwargs):
+            start_time = time.time()
+            result = func(*args, **kwargs)
+            yield from result
+            tp_prefix = "TP"
+            if torch.distributed.is_initialized():
+                pg = torch.distributed.group.WORLD
+                tp_prefix = f"TP{pg.rank()}"
+            cost_ms = (time.time() - start_time) * 1000  # Convert to milliseconds
+            desc = description if description else func.__name__
+            print(
+                f"[{tp_prefix}] {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(time.time()))} - {desc} took {cost_ms / 1000:.3f}s"
+            )
+            logging.info(f"{desc} took: {cost_ms / 1000:.3f}s")
+
+        return wrapped
+
+    return decorator
+
+
+@timer_wrapper("fastsafetensors_load")
 def fastsafetensors_weights_iterator(
     hf_weights_files: List[str],
+    use_tqdm_on_load: bool,
 ) -> Generator[Tuple[str, torch.Tensor], None, None]:
     """
     Iterate over the weights in the model safetensor files
     using fastsafetensor library to accelerate loading via GPU Direct Storage (if available).
     """
-    if SafeTensorsFileLoader is None:
+    if ParallelLoader is None:
         raise ImportError(
-            "Please install fastsafetensors via `pip install fastsafetensors`"
+            "Please install fastsafetensors via `pip install fastsafetensors >= 0.2.0`"
         )
 
+    # Initialize distributed settings
     if torch.distributed.is_initialized():
         pg = torch.distributed.group.WORLD
     else:
         pg = SingleGroup()
-
-    try:
-        rank = pg.rank()
-    except Exception:
-        rank = 0
-
-    device = torch.device(f"cuda:{rank}")
-
-    weight_files_sub_lists = [
-        hf_weights_files[i : i + pg.size()]
-        for i in range(0, len(hf_weights_files), pg.size())
-    ]
-
-    _BAR_FORMAT = (
-        "{l_bar}{bar}| {n_fmt}/{total_fmt} [{elapsed}<{remaining}, {rate_fmt}]"
+    device = torch.device(f"cuda:{pg.rank()}")
+    # Create loader
+    iterator = ParallelLoader(
+        pg,
+        hf_weights_files=hf_weights_files,
+        use_tqdm_on_load=use_tqdm_on_load,
+        device=device,
+        bbuf_size_kb=1024 * 1024 * 2,
+        use_shm=True,
     )
-
-    for f_list in tqdm(
-        weight_files_sub_lists,
-        desc="Loading safetensors using Fastsafetensor loader",
-        disable=False,
-        bar_format=_BAR_FORMAT,
-    ):
-        loader = SafeTensorsFileLoader(pg, device)
-        rank_file_map = {i: [f] for i, f in enumerate(f_list)}
-        loader.add_filenames(rank_file_map)
-        try:
-            fb = loader.copy_files_to_device()
-            try:
-                keys = list(fb.key_to_rank_lidx.keys())
-                for k in keys:
-                    t = fb.get_tensor(k)
-                    yield k, t
-            finally:
-                pass
-        finally:
-            loader.close()
+    try:
+        yield from iterator.iterate_weights()
+    finally:
+        iterator.loader.close()
 
 
 def multi_thread_safetensors_weights_iterator(
